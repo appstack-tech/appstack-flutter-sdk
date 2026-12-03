@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-03
+
+### Added
+
+- **iOS:** Support for Google App campaigns through Google's on-device conversion measurement (ODM).
+- **iOS:** More accurate install attribution from web links: the attribution match uses more device signals. No code changes are needed.
+
+### Changed
+
+- **iOS:** `appstack_match_status` is `matched`, not `organic`, for installs attributed to a Google ad.
+- **iOS:** Updated the native iOS SDK to `4.10.0` (Swift Package Manager pin and the vendored `AppstackSDK.xcframework`).
+
 ## [3.1.0] - 2026-11-18
 
 ### Added
