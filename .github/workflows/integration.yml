@@ -36,6 +36,9 @@ jobs:
   ios:
     name: iOS (${{ matrix.integration }})
     runs-on: macos-15
+    # A healthy job takes 8-20 min. Without a limit, a hung simulator launch
+    # runs until GitHub's 6 h cap, release runs included.
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -85,7 +88,11 @@ jobs:
             > "$RUNNER_TEMP/appstack-ios.log" 2>&1 &
           echo "APPSTACK_LOG_PID=$!" >> "$GITHUB_ENV"
 
+      # The harness kills and retries a `flutter test` that hangs after the
+      # build (flutter/flutter#181771); this bounds the step if both attempts
+      # hang or something else wedges.
       - name: Run build/link and hermetic runtime checks
+        timeout-minutes: 40
         env:
           APPSTACK_RUNTIME_DIAGNOSTICS_DIR: ${{ runner.temp }}/appstack-runtime-validation/ios-${{ matrix.integration }}
         run: bash tool/run_runtime_validation.sh ios "$DEVICE_ID"
@@ -114,6 +121,12 @@ jobs:
             else
               echo "(not produced)"
             fi
+            echo "::endgroup::"
+          done
+          for path in "$DIAGNOSTICS_DIR"/runtime-hung-attempt-*.log; do
+            [[ -f "$path" ]] || continue
+            echo "::group::$(basename "$path")"
+            sed -n '1,2000p' "$path"
             echo "::endgroup::"
           done
 
