@@ -33,8 +33,19 @@ MOCK_LOG="$WORK_DIR/mock-server.log"
 IOS_XCCONFIG="$APP_ROOT/ios/Flutter/RuntimeValidation.xcconfig"
 ANDROID_GENERATED_ROOT="$APP_ROOT/android/app/src/runtimeValidationGenerated"
 
+IOS_BUNDLE_ID="com.example.sampleApp"
+# iOS only. `flutter test` (before Flutter's fix for flutter/flutter#181771)
+# can launch the app before it is reading the simulator log, miss the VM
+# Service line and then wait forever with no output. Healthy runs print test
+# output 15-45 s after "Xcode build done", but loaded macos-15 runners have
+# taken up to 330 s and then passed. A run that prints nothing for this long
+# after the build is treated as hung, killed and retried.
+IOS_WATCHDOG_SECONDS="${APPSTACK_IOS_WATCHDOG_SECONDS:-600}"
+IOS_WATCHDOG_RETRIES="${APPSTACK_IOS_WATCHDOG_RETRIES:-1}"
+
 rm -f "$PORT_FILE" "$TLS_PORT_FILE" "$REQUESTS_FILE" "$RUNTIME_LOG" \
-  "$VALIDATOR_LOG" "$MOCK_LOG"
+  "$VALIDATOR_LOG" "$MOCK_LOG" "$WORK_DIR"/runtime-hung-attempt-*.log \
+  "$WORK_DIR"/mock-requests-hung-attempt-*.jsonl
 : > "$REQUESTS_FILE"
 
 mock_arguments=(
@@ -163,14 +174,96 @@ echo "Hermetic runtime validation workspace: $WORK_DIR"
 echo "Target: $MODE / $target_device"
 echo "Local proxy: $proxy_url"
 
-set +e
-flutter test integration_test/appstack_sdk_integration_test.dart \
-  --dart-define=APPSTACK_RUNTIME_VALIDATION=true \
-  --dart-define=APPSTACK_RUNTIME_PROXY_URL="$proxy_url" \
-  -d "$target_device" \
-  2>&1 | tee "$RUNTIME_LOG"
-test_rc=${PIPESTATUS[0]}
-set -e
+flutter_test_args=(
+  integration_test/appstack_sdk_integration_test.dart
+  --dart-define=APPSTACK_RUNTIME_VALIDATION=true
+  --dart-define=APPSTACK_RUNTIME_PROXY_URL="$proxy_url"
+  -d "$target_device"
+)
+
+# Prints the size of a file in bytes.
+file_size() {
+  wc -c < "$1" | tr -d ' '
+}
+
+# Runs `flutter test` in its own process group, streaming its output to the
+# console and to $RUNTIME_LOG. Returns its exit code, or 124 when the watchdog
+# killed it because nothing was printed for $IOS_WATCHDOG_SECONDS after
+# "Xcode build done".
+run_ios_attempt() {
+  : > "$RUNTIME_LOG"
+  set -m
+  flutter test "${flutter_test_args[@]}" > "$RUNTIME_LOG" 2>&1 &
+  local test_pid=$!
+  set +m
+  tail -n +1 -f "$RUNTIME_LOG" &
+  local tail_pid=$!
+
+  local last_size=-1 quiet_since=0 now size
+  while kill -0 "$test_pid" 2>/dev/null; do
+    sleep 5
+    if ! grep -q "Xcode build done" "$RUNTIME_LOG"; then
+      continue
+    fi
+    now=$(date +%s)
+    size=$(file_size "$RUNTIME_LOG")
+    if [[ "$size" != "$last_size" ]]; then
+      last_size="$size"
+      quiet_since="$now"
+    elif (( now - quiet_since >= IOS_WATCHDOG_SECONDS )); then
+      {
+        echo
+        echo "Watchdog: no output for ${IOS_WATCHDOG_SECONDS}s after the build; treating the run as hung."
+        echo "Processes at the time:"
+        # ps, not pgrep: the parent and group columns show what is stuck.
+        # shellcheck disable=SC2009
+        ps -ax -o pid,ppid,pgid,etime,command | grep -E "simctl|flutter|dart|xcrun" | grep -v grep || true
+      } >> "$RUNTIME_LOG"
+      sleep 1
+      kill -TERM -- "-$test_pid" 2>/dev/null || true
+      sleep 5
+      kill -KILL -- "-$test_pid" 2>/dev/null || true
+      wait "$test_pid" 2>/dev/null || true
+      kill "$tail_pid" 2>/dev/null || true
+      wait "$tail_pid" 2>/dev/null || true
+      xcrun simctl terminate "$target_device" "$IOS_BUNDLE_ID" >/dev/null 2>&1 || true
+      return 124
+    fi
+  done
+
+  local rc=0
+  wait "$test_pid" || rc=$?
+  sleep 1
+  kill "$tail_pid" 2>/dev/null || true
+  wait "$tail_pid" 2>/dev/null || true
+  return "$rc"
+}
+
+test_rc=0
+if [[ "$MODE" == "ios" ]]; then
+  attempt=1
+  while true; do
+    test_rc=0
+    run_ios_attempt || test_rc=$?
+    if [[ "$test_rc" -ne 124 ]]; then
+      break
+    fi
+    mv "$RUNTIME_LOG" "$WORK_DIR/runtime-hung-attempt-$attempt.log"
+    cp "$REQUESTS_FILE" "$WORK_DIR/mock-requests-hung-attempt-$attempt.jsonl"
+    : > "$REQUESTS_FILE"
+    if (( attempt > IOS_WATCHDOG_RETRIES )); then
+      echo "flutter test hung after the build on every attempt ($attempt); see runtime-hung-attempt-*.log in $WORK_DIR" >&2
+      exit 1
+    fi
+    echo "::warning::flutter test hung after the build (attempt $attempt, flutter/flutter#181771); retrying"
+    attempt=$((attempt + 1))
+  done
+else
+  set +e
+  flutter test "${flutter_test_args[@]}" 2>&1 | tee "$RUNTIME_LOG"
+  test_rc=${PIPESTATUS[0]}
+  set -e
+fi
 if [[ "$test_rc" -ne 0 ]]; then
   echo "Flutter runtime probe failed; diagnostics are in $WORK_DIR" >&2
   exit "$test_rc"
