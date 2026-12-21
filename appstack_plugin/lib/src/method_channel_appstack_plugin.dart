@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../appstack_plugin_platform_interface.dart';
 
-const _kWrapperVersion = 'flutter-3.3.0';
+const _kWrapperVersion = 'flutter-3.3.1';
 
 /// An implementation of [AppstackPluginPlatform] that uses method channels.
 class MethodChannelAppstackPlugin extends AppstackPluginPlatform {
